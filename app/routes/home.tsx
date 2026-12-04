@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import type { CSSProperties, FormEvent } from "react";
 import { Link } from "react-router";
 import type { Route } from "./+types/home";
+import knockSoundUrl from "../../sounds/Realistic Door Knock (Meme Troll Noise) - Sound Effect for editing.mp3";
 
 type Phase = "focus" | "break";
 type SurvivalRecord = {
@@ -132,15 +133,14 @@ function formatTime(seconds: number) {
   return `${m}:${s}`;
 }
 
-function getLocalDate() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+function getUtcDate() {
+  return new Date().toISOString().slice(0, 10);
 }
 
-function getPreviousDate() {
+function getPreviousUtcDate() {
   const d = new Date();
-  d.setDate(d.getDate() - 1);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
 }
 
 export function meta({}: Route.MetaArgs) {
@@ -160,6 +160,7 @@ export default function Home() {
   const [secondsLeft, setSecondsLeft] = useState(25 * 60);
   const [isRunning, setIsRunning] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [showPauseWarning, setShowPauseWarning] = useState(false);
   const [record, setRecord] = useState<SurvivalRecord>(DEFAULT_RECORD);
   const [storageWarning, setStorageWarning] = useState("");
 
@@ -188,6 +189,7 @@ export default function Home() {
   const ghostAudioRef = useRef<HTMLAudioElement | null>(null); // ghost breath loop (break)
   const stickAudioRef = useRef<HTMLAudioElement | null>(null); // walking-stick loop (break)
   const scareAudioRef = useRef<HTMLAudioElement | null>(null); // one-shot scare sting
+  const knockAudioRef = useRef<HTMLAudioElement | null>(null); // pause warning knock
   const audioUnlockedRef = useRef(false);                      // true after first user gesture
 
   // ── Interval ref (the actual ticker) ──────────────────────────────────
@@ -310,6 +312,12 @@ export default function Home() {
     scareAudioRef.current = playSting(pickRandom(SCARE_STINGS), 0.8);
   }
 
+  function playKnockingSound() {
+    if (!audioUnlockedRef.current || !soundEnabledRef.current) return;
+    stopAudio(knockAudioRef);
+    knockAudioRef.current = playSting(knockSoundUrl, 0.75);
+  }
+
   const triggerJumpScare = useCallback(() => {
     if (scareTimerRef.current) clearTimeout(scareTimerRef.current);
     const img = pickRandom(SCARE_IMAGES);
@@ -334,14 +342,14 @@ export default function Home() {
         ? activeSlot.focusMinutes
         : focusMinutesRef.current;
 
-      const today = getLocalDate();
+      const today = getUtcDate();
       const nextRecord: SurvivalRecord = {
         sessions: rec.sessions + 1,
         minutes: rec.minutes + fMin,
         streak:
           rec.lastSessionDate === today
             ? rec.streak
-            : rec.lastSessionDate === getPreviousDate()
+            : rec.lastSessionDate === getPreviousUtcDate()
               ? rec.streak + 1
               : 1,
         lastSessionDate: today,
@@ -365,7 +373,7 @@ export default function Home() {
       }
       triggerJumpScare();
 
-      // ── Write session log entry for the stats page ──────────────────
+      // ── Write session to localStorage (offline fallback) ────────────
       try {
         const rawLog = window.localStorage.getItem(LOG_KEY);
         const existingLog: Array<{ date: string; focusMinutes: number }> =
@@ -377,6 +385,15 @@ export default function Home() {
       } catch {
         // Storage full or unavailable — progress page will just show less data
       }
+
+      // ── Sync to MongoDB via the API route (best-effort, fire-and-forget) ─
+      // We don't await this or block the UI on it; if the user is not logged in
+      // or the network fails, the localStorage fallback above is sufficient.
+      fetch("/api/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ focusMinutes: fMin }),
+      }).catch(() => { /* ignore — not logged in or offline */ });
 
       // Determine break duration from the current active slot or the slider
       const setId = activeSetIdRef.current;
@@ -500,20 +517,33 @@ export default function Home() {
       stopAudio(ghostAudioRef);
       stopAudio(stickAudioRef);
       stopAudio(scareAudioRef);
+      stopAudio(knockAudioRef);
       if (scareTimerRef.current) clearTimeout(scareTimerRef.current);
     };
   }, []);
 
   // ── Controls ───────────────────────────────────────────────────────────
-  function toggleTimer() {
+  function pauseWithWarning() {
     unlockAudio();
-    const nextRunning = !isRunning;
-    setIsRunning(nextRunning);
-    if (nextRunning && phase === "focus" && soundEnabled) {
+    playKnockingSound();
+    setIsRunning(false);
+    isRunningRef.current = false;
+    setShowPauseWarning(true);
+    stopBgAudio();
+    stopGhostBreath();
+  }
+
+  function toggleTimer() {
+    if (isRunning) {
+      pauseWithWarning();
+      return;
+    }
+
+    unlockAudio();
+    setShowPauseWarning(false);
+    setIsRunning(true);
+    if (phase === "focus" && soundEnabled) {
       startBgAudio();
-    } else if (!nextRunning) {
-      stopBgAudio();
-      stopGhostBreath();
     }
   }
 
@@ -526,6 +556,7 @@ export default function Home() {
       // Muting — stop everything immediately
       stopBgAudio();
       stopGhostBreath(); // also stops walking stick (see stopGhostBreath)
+      stopAudio(knockAudioRef);
     } else if (phase === "focus" && isRunning) {
       startBgAudio();
     } else if (phase === "break" && isRunning) {
@@ -535,6 +566,7 @@ export default function Home() {
   }
 
   function exitSession() {
+    setShowPauseWarning(false);
     setIsRunning(false);
     isRunningRef.current = false;
     if (tickerRef.current) {
@@ -547,6 +579,7 @@ export default function Home() {
     activeSlotIndexRef.current = 0;
     stopBgAudio();
     stopGhostBreath();
+    stopAudio(knockAudioRef);
     if (scareTimerRef.current) clearTimeout(scareTimerRef.current);
     setScareVisible(false);
     setScareImage(null);
@@ -737,6 +770,32 @@ export default function Home() {
         </div>
       )}
 
+      {showPauseWarning && (
+        <div className="pause-warning-overlay">
+          <section
+            className="pause-warning-card"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="pause-warning-title"
+            aria-describedby="pause-warning-description"
+          >
+            <p className="pause-warning-eyebrow">MOTION DETECTED // PERIMETER BREACH</p>
+            <h2 id="pause-warning-title">LEAVING NOW WILL KILL YOUR STREAK</h2>
+            <p id="pause-warning-description">
+              The dead are at the door. Return to the session or abandon this run and risk losing your survival streak.
+            </p>
+            <div className="pause-warning-actions">
+              <button type="button" className="pause-resume-button" onClick={toggleTimer} autoFocus>
+                RETURN TO SESSION
+              </button>
+              <button type="button" className="pause-abandon-button" onClick={exitSession}>
+                ABANDON RUN
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
       {/* Ambient horror imagery */}
       <div className="ambient-horror" aria-hidden="true">
         <svg className="horror-eye horror-eye-left" viewBox="0 0 60 30">
@@ -804,6 +863,62 @@ export default function Home() {
           </div>
 
           <section className="timer-card" aria-label="Focus session timer">
+            {/* ── Background zombie silhouette (always visible, behind everything) ── */}
+            {/* Pure SVG zombie: arms out, decomposing body, glowing eyes. No images. */}
+            <svg
+              className="timer-card-zombie"
+              viewBox="0 0 160 320"
+              fill="none"
+              xmlns="http://www.w3.org/2000/svg"
+              aria-hidden="true"
+            >
+              {/* Head */}
+              <path d="M58 40 C55 12 82 4 102 10 C122 17 128 40 122 60 C118 73 106 80 95 82 L93 94 L76 94 L74 82 C63 76 54 62 58 40Z" fill="#0d0303" stroke="#2a0808" strokeWidth="1"/>
+              {/* Jaw */}
+              <path d="M74 94 C70 100 68 110 71 115 C75 119 90 121 98 118 C104 115 102 104 96 94Z" fill="#0d0303" stroke="#2a0808" strokeWidth="0.8"/>
+              {/* Teeth */}
+              <rect x="76" y="109" width="4" height="6" rx="1" fill="#b0a090" opacity="0.65"/>
+              <rect x="82" y="108" width="4" height="7" rx="1" fill="#b0a090" opacity="0.65"/>
+              <rect x="88" y="108" width="3" height="6" rx="1" fill="#b0a090" opacity="0.6"/>
+              <rect x="93" y="109" width="3" height="5" rx="1" fill="#b0a090" opacity="0.55"/>
+              {/* Eyes */}
+              <ellipse cx="76" cy="52" rx="8" ry="8" fill="#080202"/>
+              <ellipse cx="76" cy="52" rx="4.5" ry="4.5" fill="#c0180a" opacity="0.85" className="zombie-eye-glow"/>
+              <ellipse cx="76" cy="52" rx="2" ry="2" fill="#ff3010"/>
+              <ellipse cx="108" cy="52" rx="8" ry="8" fill="#080202"/>
+              <ellipse cx="108" cy="52" rx="4.5" ry="4.5" fill="#c0180a" opacity="0.85" className="zombie-eye-glow"/>
+              <ellipse cx="108" cy="52" rx="2" ry="2" fill="#ff3010"/>
+              {/* Nose cavity */}
+              <ellipse cx="88" cy="66" rx="2.5" ry="3" fill="#060101"/>
+              <ellipse cx="94" cy="66" rx="2.5" ry="3" fill="#060101"/>
+              {/* Neck */}
+              <path d="M80 94 L78 118 L98 118 L96 94Z" fill="#0d0303" stroke="#1e0808" strokeWidth="0.8"/>
+              {/* Torso — ragged shirt */}
+              <path d="M52 118 C46 128 42 148 44 170 L46 210 L58 214 L60 250 L118 250 L120 214 L132 210 L134 170 C136 148 132 128 126 118 L96 118 L90 128 L84 118Z" fill="#0d0808" stroke="#1e0808" strokeWidth="1"/>
+              {/* Shirt tears */}
+              <path d="M56 135 L52 148 M64 123 L61 136 M114 135 L118 146 M106 123 L109 135" stroke="#1a0404" strokeWidth="1.2" strokeLinecap="round"/>
+              {/* Ribs */}
+              <path d="M70 155 C65 159 64 167 70 169 C76 171 78 162 74 157Z" fill="#060101" stroke="#2a0808" strokeWidth="0.8"/>
+              <path d="M73 169 C68 174 68 182 74 183 C80 184 82 175 78 170Z" fill="#060101" stroke="#2a0808" strokeWidth="0.8"/>
+              <path d="M75 183 C71 188 71 194 76 195 C81 196 83 189 80 184Z" fill="#060101" stroke="#2a0808" strokeWidth="0.8"/>
+              <path d="M98 155 C103 159 104 167 98 169 C92 171 90 162 94 157Z" fill="#060101" stroke="#2a0808" strokeWidth="0.8"/>
+              <path d="M95 169 C100 174 100 182 94 183 C88 184 86 175 90 170Z" fill="#060101" stroke="#2a0808" strokeWidth="0.8"/>
+              <path d="M93 183 C97 188 97 194 92 195 C87 196 85 189 88 184Z" fill="#060101" stroke="#2a0808" strokeWidth="0.8"/>
+              {/* Left arm — outstretched */}
+              <path d="M52 124 C40 126 22 128 8 126 C2 125 -1 130 1 136 C3 141 14 143 26 142 C40 140 50 138 56 134Z" fill="#0d0808" stroke="#1e0808" strokeWidth="1"/>
+              {/* Left hand fingers */}
+              <path d="M1 136 L-7 130 M0 138 L-7 136 M1 141 L-6 143 M3 143 L-3 148" stroke="#1e0808" strokeWidth="1.2" strokeLinecap="round"/>
+              {/* Right arm */}
+              <path d="M116 124 C128 120 148 118 162 121 C168 123 170 130 167 135 C164 140 152 141 140 139 C126 137 118 135 112 130Z" fill="#0d0808" stroke="#1e0808" strokeWidth="1"/>
+              {/* Right hand fingers */}
+              <path d="M167 135 L174 130 M168 137 L175 135 M167 140 L174 142 M165 142 L171 147" stroke="#1e0808" strokeWidth="1.2" strokeLinecap="round"/>
+              {/* Legs */}
+              <path d="M60 250 L55 300 L60 305 L70 305 L75 265 L82 250Z" fill="#0d0808" stroke="#1e0808" strokeWidth="1"/>
+              <path d="M88 250 L93 265 L98 305 L108 305 L113 300 L107 250Z" fill="#0d0808" stroke="#1e0808" strokeWidth="1"/>
+              {/* Feet */}
+              <path d="M55 300 C49 302 47 308 51 311 C55 314 66 311 70 305Z" fill="#0d0808" stroke="#1e0808" strokeWidth="0.8"/>
+              <path d="M113 300 C119 303 121 309 117 312 C113 315 102 311 98 305Z" fill="#0d0808" stroke="#1e0808" strokeWidth="0.8"/>
+            </svg>
             <div className="timer-card-head">
               <div className="phase-label">
                 <span className={`phase-indicator ${phase}`} />
@@ -815,6 +930,56 @@ export default function Home() {
               </div>
               <span className="cycle-label">CYCLE {String(record.sessions + 1).padStart(2, "0")}</span>
             </div>
+
+            {phase === "focus" && isRunning && (
+              /* ── Focus session zombie silhouettes ─────────────────────────── */
+              /* Three zombie silhouettes creep in from the edges during focus.  */
+              /* They're dimmer than the break-time zombie to stay atmospheric.  */
+              <div className="focus-silhouettes" aria-hidden="true">
+                {/* Left zombie — approaching from left edge */}
+                <svg className="focus-zombie focus-zombie--left" viewBox="0 0 100 200" fill="none">
+                  <path d="M38 25C36 8 52 2 65 7C78 12 82 28 78 42C75 52 66 58 59 59L57 68L46 68L44 59C37 55 32 42 38 25Z" fill="#0a0202"/>
+                  <ellipse cx="49" cy="34" rx="6" ry="6" fill="#040101"/>
+                  <ellipse cx="49" cy="34" rx="3.5" ry="3.5" fill="#8a1008" opacity="0.8" className="zombie-eye-glow"/>
+                  <ellipse cx="68" cy="34" rx="6" ry="6" fill="#040101"/>
+                  <ellipse cx="68" cy="34" rx="3.5" ry="3.5" fill="#8a1008" opacity="0.8" className="zombie-eye-glow"/>
+                  <path d="M44 59L43 74L57 74L56 59Z" fill="#0a0202"/>
+                  <path d="M32 74C28 80 26 95 27 110L29 140L38 143L39 170L72 170L73 143L82 140L83 110C84 95 82 80 78 74L56 74L52 82L48 74Z" fill="#0a0202"/>
+                  <path d="M36 80 C26 82 15 83 5 82 C0 81 -1 86 0 91 C1 95 10 97 18 96 C28 94 34 92 37 88Z" fill="#0a0202"/>
+                  <path d="M78 80C88 78 98 79 104 82C108 84 108 90 106 94C104 98 95 99 86 97C76 95 72 93 71 88Z" fill="#0a0202"/>
+                  <path d="M39 170L35 195L40 198L48 198L51 175L55 170Z" fill="#0a0202"/>
+                  <path d="M56 170L59 175L62 198L70 198L75 195L71 170Z" fill="#0a0202"/>
+                </svg>
+
+                {/* Right zombie — approaching from right edge */}
+                <svg className="focus-zombie focus-zombie--right" viewBox="0 0 100 200" fill="none">
+                  <path d="M38 25C36 8 52 2 65 7C78 12 82 28 78 42C75 52 66 58 59 59L57 68L46 68L44 59C37 55 32 42 38 25Z" fill="#0a0202"/>
+                  <ellipse cx="49" cy="34" rx="6" ry="6" fill="#040101"/>
+                  <ellipse cx="49" cy="34" rx="3.5" ry="3.5" fill="#8a1008" opacity="0.8" className="zombie-eye-glow"/>
+                  <ellipse cx="68" cy="34" rx="6" ry="6" fill="#040101"/>
+                  <ellipse cx="68" cy="34" rx="3.5" ry="3.5" fill="#8a1008" opacity="0.8" className="zombie-eye-glow"/>
+                  <path d="M44 59L43 74L57 74L56 59Z" fill="#0a0202"/>
+                  <path d="M32 74C28 80 26 95 27 110L29 140L38 143L39 170L72 170L73 143L82 140L83 110C84 95 82 80 78 74L56 74L52 82L48 74Z" fill="#0a0202"/>
+                  <path d="M36 80C26 82 15 83 5 82C0 81 -1 86 0 91C1 95 10 97 18 96C28 94 34 92 37 88Z" fill="#0a0202"/>
+                  <path d="M78 80C88 78 98 79 104 82C108 84 108 90 106 94C104 98 95 99 86 97C76 95 72 93 71 88Z" fill="#0a0202"/>
+                  <path d="M39 170L35 195L40 198L48 198L51 175L55 170Z" fill="#0a0202"/>
+                  <path d="M56 170L59 175L62 198L70 198L75 195L71 170Z" fill="#0a0202"/>
+                </svg>
+
+                {/* Far background zombie — small, top of card, barely visible */}
+                <svg className="focus-zombie focus-zombie--far" viewBox="0 0 60 120" fill="none">
+                  <path d="M22 15C21 5 31 1 39 4C47 7 50 17 47 26C45 32 40 35 36 36L35 41L28 41L27 36C22 33 19 25 22 15Z" fill="#080101"/>
+                  <ellipse cx="30" cy="20" rx="4" ry="4" fill="#020000"/>
+                  <ellipse cx="30" cy="20" rx="2" ry="2" fill="#6a0808" opacity="0.7" className="zombie-eye-glow"/>
+                  <ellipse cx="41" cy="20" rx="4" ry="4" fill="#020000"/>
+                  <ellipse cx="41" cy="20" rx="2" ry="2" fill="#6a0808" opacity="0.7" className="zombie-eye-glow"/>
+                  <path d="M27 41L26 46L35 46L34 41Z" fill="#080101"/>
+                  <path d="M19 46C17 50 15 58 16 68L17 85L23 87L24 102L44 102L45 87L51 85L52 68C53 58 51 50 49 46L34 46L31 51L29 46Z" fill="#080101"/>
+                  <path d="M19 50C13 51 7 52 2 51C-1 51 -1 55 0 58C1 61 7 62 13 61C18 60 21 58 22 55Z" fill="#080101"/>
+                  <path d="M49 50C55 49 61 50 64 52C67 54 67 58 65 61C63 63 57 64 51 62C45 61 43 59 42 55Z" fill="#080101"/>
+                </svg>
+              </div>
+            )}
 
             {phase === "break" && (
               <div className="breach-scene" aria-label="A creature is inside the perimeter">
@@ -900,7 +1065,7 @@ export default function Home() {
               <button
                 type="button"
                 className="reset-button"
-                onClick={exitSession}
+                onClick={pauseWithWarning}
                 aria-label="Exit session"
               >
                 <svg viewBox="0 0 18 18" aria-hidden="true">

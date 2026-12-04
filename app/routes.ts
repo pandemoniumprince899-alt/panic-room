@@ -1,13 +1,14 @@
 // ─── Route manifest ─────────────────────────────────────────────────────────
 // React Router v7 framework-mode route config.
-// Each entry maps a URL path to a route module file inside app/routes/.
 import { type RouteConfig, index, route } from "@react-router/dev/routes";
 
 export default [
-  // Home — the main timer (/)
-  index("routes/home.tsx"),
-  // Login / sign-up page (/login)
-  route("login", "routes/login.tsx"),
-  // Progress / stats dashboard (/stats)
-  route("stats", "routes/stats.tsx"),
+  index("routes/home.tsx"),                       // /
+  route("login",       "routes/login.tsx"),        // /login
+  route("auth/google", "routes/auth.google.tsx"),  // /auth/google
+  route("auth/google/callback", "routes/auth.google.callback.tsx"),
+  route("stats",       "routes/stats.tsx"),        // /stats
+  route("leaderboard", "routes/leaderboard.tsx"),  // /leaderboard
+  route("logout",      "routes/logout.tsx"),       // /logout  (action-only)
+  route("api/session", "routes/api.session.tsx"),  // /api/session  (POST to log a session)
 ] satisfies RouteConfig;

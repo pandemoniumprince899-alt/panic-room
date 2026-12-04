@@ -34,6 +34,26 @@ npm run dev
 
 Your application will be available at `http://localhost:5173`.
 
+### MongoDB account storage
+
+The app stores account records and aggregate survival stats in MongoDB, and stores each completed session in a separate session log. Set these server-side environment variables before starting the app:
+
+```env
+MONGODB_URI=mongodb://127.0.0.1:27017/lastlight
+SESSION_SECRET=replace-with-a-random-secret
+GOOGLE_CLIENT_ID=your-google-oauth-client-id
+GOOGLE_CLIENT_SECRET=your-google-oauth-client-secret
+GOOGLE_REDIRECT_URI=http://localhost:5173/auth/google/callback
+```
+
+Create a Google OAuth web client and register the exact redirect URI above in Google Cloud Console. For production, set `GOOGLE_REDIRECT_URI` to the public HTTPS callback URL, use a MongoDB deployment URI and a unique `SESSION_SECRET`, and do not commit real credentials. Generate a session secret with:
+
+```bash
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+Registration accepts an email address from any provider; accounts created before email support can still sign in with their survivor name. Google sign-in requires the OAuth environment variables above. Authenticated survivors can view their account history at `/stats`. The public `/leaderboard` page shows the top 20 survivors by all-time focus minutes and by focus minutes recorded today (UTC).
+
 ## Building for Production
 
 Create a production build:

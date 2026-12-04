@@ -1,7 +1,8 @@
 // ─── Root layout ─────────────────────────────────────────────────────────────
-// This file is the persistent HTML shell that wraps every page.
-// It also exports a shared nav bar that reads the logged-in user from
-// localStorage and shows their name + links to all three pages.
+// The persistent HTML shell that wraps every page.
+// A root loader reads the signed session cookie server-side so the nav bar
+// is rendered correctly on the first request (no flash of wrong state).
+// The logout button POSTs to /logout which destroys the cookie.
 import {
   isRouteErrorResponse,
   Links,
@@ -10,11 +11,12 @@ import {
   Outlet,
   Scripts,
   ScrollRestoration,
-  useNavigate,
+  useLoaderData,
+  Form,
 } from "react-router";
-import { useEffect, useState } from "react";
 
 import type { Route } from "./+types/root";
+import { getUserSession } from "./lib/session.server.js";
 import "./app.css";
 
 // ── Font link tags ─────────────────────────────────────────────────────────
@@ -31,9 +33,15 @@ export const links: Route.LinksFunction = () => [
   },
 ];
 
+// ── Root loader: read the session cookie ──────────────────────────────────
+// Runs on every navigation. Returns the username (or null) so the nav bar
+// always reflects the real auth state from the cookie.
+export async function loader({ request }: Route.LoaderArgs) {
+  const session = await getUserSession(request);
+  return { username: session?.username ?? null };
+}
+
 // ── Persistent HTML shell ───────────────────────────────────────────────────
-// React Router calls this once to build the full <html> document.
-// `children` is whatever the active route renders.
 export function Layout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
@@ -52,67 +60,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
   );
 }
 
-// ── Storage key shared with all pages ────────────────────────────────────
-const SESSION_KEY = "last-light-session";
-
 // ── Shared app shell with nav bar ─────────────────────────────────────────
-// App wraps every route with a minimal horror-themed nav bar.
-// The nav reads localStorage on mount so it always reflects the current
-// login state without requiring a server round-trip.
 export default function App() {
-  const navigate = useNavigate();
-  const [username, setUsername] = useState<string | null>(null);
-
-  // Read session from localStorage when the component first mounts
-  useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(SESSION_KEY);
-      if (raw) {
-        const session = JSON.parse(raw) as { username?: string };
-        if (session?.username) setUsername(session.username);
-      }
-    } catch {
-      // localStorage unavailable — stay logged-out
-    }
-
-    // Listen for storage events so the nav updates when login/logout happens
-    // in the same tab (via manual dispatchEvent) or another tab.
-    const handler = (e: StorageEvent | Event) => {
-      const key = (e as StorageEvent).key;
-      if (key && key !== SESSION_KEY) return; // ignore unrelated keys
-      try {
-        const raw = window.localStorage.getItem(SESSION_KEY);
-        if (raw) {
-          const session = JSON.parse(raw) as { username?: string };
-          setUsername(session?.username ?? null);
-        } else {
-          setUsername(null);
-        }
-      } catch {
-        setUsername(null);
-      }
-    };
-    window.addEventListener("storage", handler);
-    window.addEventListener("last-light-auth", handler);
-    return () => {
-      window.removeEventListener("storage", handler);
-      window.removeEventListener("last-light-auth", handler);
-    };
-  }, []);
-
-  function handleLogout() {
-    window.localStorage.removeItem(SESSION_KEY);
-    setUsername(null);
-    // Notify other components in the same tab
-    window.dispatchEvent(new Event("last-light-auth"));
-    navigate("/login");
-  }
+  const { username } = useLoaderData<typeof loader>();
 
   return (
     <>
       {/* ── Global navigation bar ── */}
       <nav className="global-nav" aria-label="Site navigation">
-        {/* Brand mark */}
+        {/* Brand */}
         <NavLink to="/" className="global-nav__brand" aria-label="Timer">
           <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
             <path d="M16 3 28 25H4L16 3Z" />
@@ -126,8 +82,13 @@ export default function App() {
           <NavLink to="/" end className={({ isActive }) => isActive ? "nav-link nav-link--active" : "nav-link"}>
             TIMER
           </NavLink>
-          <NavLink to="/stats" className={({ isActive }) => isActive ? "nav-link nav-link--active" : "nav-link"}>
-            PROGRESS
+          {username && (
+            <NavLink to="/stats" className={({ isActive }) => isActive ? "nav-link nav-link--active" : "nav-link"}>
+              PROGRESS
+            </NavLink>
+          )}
+          <NavLink to="/leaderboard" className={({ isActive }) => isActive ? "nav-link nav-link--active" : "nav-link"}>
+            RANKINGS
           </NavLink>
         </div>
 
@@ -139,19 +100,18 @@ export default function App() {
                 <span className="signal-dot" aria-hidden="true" />
                 {username.toUpperCase()}
               </span>
-              <button type="button" className="nav-logout-btn" onClick={handleLogout}>
-                RETREAT
-              </button>
+              {/* POST to /logout to destroy the cookie */}
+              <Form method="post" action="/logout" style={{ display: "contents" }}>
+                <button type="submit" className="nav-logout-btn">RETREAT</button>
+              </Form>
             </>
           ) : (
-            <NavLink to="/login" className="nav-login-btn">
-              IDENTIFY
-            </NavLink>
+            <NavLink to="/login" className="nav-login-btn">IDENTIFY</NavLink>
           )}
         </div>
       </nav>
 
-      {/* ── Active route renders here ── */}
+      {/* Active route renders here */}
       <Outlet />
     </>
   );

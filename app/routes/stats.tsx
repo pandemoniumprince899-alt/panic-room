@@ -1,12 +1,15 @@
-// ─── Progress / Stats page ────────────────────────────────────────────────
-// Displays the survivor's full history: total sessions, time survived,
-// daily streak, a 28-day activity grid, and a per-day session breakdown.
-// All data is read from localStorage — the same keys written by home.tsx.
-import { useEffect, useState } from "react";
-import { Link } from "react-router";
+// ─── Progress / Stats page ─────────────────────────────────────────────────────
+// Server-rendered via a loader that reads MongoDB.
+// Shows the logged-in user's full history: KPI cards, 28-day activity grid,
+// peak day, recent sessions, and links to the global leaderboard.
+// Redirects to /login if the user is not authenticated.
+import { redirect, useLoaderData, Link } from "react-router";
 import type { Route } from "./+types/stats";
+import { getUserSession } from "../lib/session.server.js";
+import { connectDB } from "../lib/db.server.js";
+import { User, SessionLog } from "../lib/models.server.js";
 
-// ── Page meta ───────────────────────────────────────────────────────────────
+// ── Page meta ────────────────────────────────────────────────────────────────
 export function meta({}: Route.MetaArgs) {
   return [
     { title: "LAST LIGHT — Survival Report" },
@@ -14,53 +17,60 @@ export function meta({}: Route.MetaArgs) {
   ];
 }
 
-// ── localStorage keys (must match home.tsx) ─────────────────────────────────
-const STORAGE_KEY      = "last-light-survival-record";  // aggregate totals
-const LOG_KEY          = "last-light-session-log";       // daily session log
-const SESSION_KEY      = "last-light-session";           // current user session
+// ── Loader ───────────────────────────────────────────────────────────────────
+export async function loader({ request }: Route.LoaderArgs) {
+  // Require authentication.
+  const session = await getUserSession(request);
+  if (!session) throw redirect("/login");
 
-// ── Types ────────────────────────────────────────────────────────────────────
-type SurvivalRecord = {
-  sessions: number;
-  minutes: number;
-  streak: number;
-  lastSessionDate: string | null;
-};
+  await connectDB();
 
-// One entry per completed focus session
-type SessionLogEntry = {
-  date: string;        // "YYYY-MM-DD"
-  focusMinutes: number;
-};
+  // Fetch the user's aggregate record from the users collection.
+  const user = await User.findById(session.userId).lean();
+  if (!user) throw redirect("/login");
+
+  // Fetch the last 90 session log entries for this user (sorted newest first).
+  const rawLog = await SessionLog.find({ userId: session.userId })
+    .sort({ createdAt: -1 })
+    .limit(90)
+    .lean();
+
+  // Serialize to plain objects (Mongoose docs aren't JSON-safe as-is).
+  const sessionLog = rawLog.map((e) => ({
+    date: e.date,
+    focusMinutes: e.focusMinutes,
+  }));
+
+  return {
+    username:      user.username,
+    totalSessions: user.totalSessions,
+    totalMinutes:  user.totalMinutes ?? 0,
+    streak:        user.streak ?? 0,
+    sessionLog,
+  };
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/** Format a minute count as "Xh Ym". */
 function formatMinutes(total: number) {
   const h = Math.floor(total / 60);
   const m = total % 60;
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
-/** Return the ISO date string for N days ago. */
 function dateNDaysAgo(n: number): string {
   const d = new Date();
-  d.setDate(d.getDate() - n);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  d.setUTCDate(d.getUTCDate() - n);
+  return d.toISOString().slice(0, 10);
 }
 
-/** Return today's ISO date string. */
-function today(): string {
-  return dateNDaysAgo(0);
-}
+function todayStr(): string { return dateNDaysAgo(0); }
 
-/** Abbreviate a day label for the grid header. */
 function dayLabel(isoDate: string): string {
   const d = new Date(isoDate + "T00:00:00");
   return ["SU","MO","TU","WE","TH","FR","SA"][d.getDay()];
 }
 
-/** Return "DD/MM" from an ISO date string. */
 function shortDate(isoDate: string): string {
   const [, m, d] = isoDate.split("-");
   return `${d}/${m}`;
@@ -68,63 +78,29 @@ function shortDate(isoDate: string): string {
 
 // ── Component ─────────────────────────────────────────────────────────────────
 export default function Stats() {
-  // Loaded from localStorage
-  const [record, setRecord] = useState<SurvivalRecord | null>(null);
-  const [log, setLog] = useState<SessionLogEntry[]>([]);
-  const [username, setUsername] = useState<string | null>(null);
+  const { username, totalSessions, totalMinutes, streak, sessionLog } =
+    useLoaderData<typeof loader>();
 
-  // Build the last 28 days date array (oldest → newest)
+  // Build the last 28 days date array (oldest → newest).
   const last28 = Array.from({ length: 28 }, (_, i) => dateNDaysAgo(27 - i));
 
-  // Load all data on mount
-  useEffect(() => {
-    // ── Current user ──────────────────────────────────────────────────────
-    try {
-      const raw = window.localStorage.getItem(SESSION_KEY);
-      if (raw) {
-        const session = JSON.parse(raw) as { username?: string };
-        if (session?.username) setUsername(session.username);
-      }
-    } catch { /* ignore */ }
-
-    // ── Aggregate record ──────────────────────────────────────────────────
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as SurvivalRecord;
-        if (parsed && typeof parsed.sessions === "number") setRecord(parsed);
-      }
-    } catch { /* ignore */ }
-
-    // ── Session log ───────────────────────────────────────────────────────
-    try {
-      const raw = window.localStorage.getItem(LOG_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) setLog(parsed as SessionLogEntry[]);
-      }
-    } catch { /* ignore */ }
-  }, []);
-
-  // ── Derived stats ────────────────────────────────────────────────────────
-
-  // Map date → total focus minutes that day
+  // Map date → total focus minutes that day.
   const minutesByDate = new Map<string, number>();
-  for (const entry of log) {
+  for (const entry of sessionLog) {
     minutesByDate.set(entry.date, (minutesByDate.get(entry.date) ?? 0) + entry.focusMinutes);
   }
 
-  // Peak day (most focused in a single day)
+  // Peak day.
   let peakDate = "";
   let peakMinutes = 0;
   for (const [date, mins] of minutesByDate) {
     if (mins > peakMinutes) { peakDate = date; peakMinutes = mins; }
   }
 
-  // Most recent 10 sessions in reverse chronological order
-  const recentSessions = [...log].reverse().slice(0, 10);
+  // Most recent 10 sessions.
+  const recentSessions = [...sessionLog].slice(0, 10);
 
-  // Colour intensity for the activity grid cell
+  // Activity grid intensity.
   function cellIntensity(date: string): number {
     const mins = minutesByDate.get(date) ?? 0;
     if (mins === 0) return 0;
@@ -134,11 +110,10 @@ export default function Stats() {
     return 4;
   }
 
-  const totalHours = Math.floor((record?.minutes ?? 0) / 60);
-  const totalMins  = (record?.minutes ?? 0) % 60;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const remMins    = totalMinutes % 60;
   const activeDays = minutesByDate.size;
 
-  // ── Render ───────────────────────────────────────────────────────────────
   return (
     <main className="stats-shell">
       <div className="grain-overlay" aria-hidden="true" />
@@ -152,36 +127,37 @@ export default function Stats() {
           </div>
           <div className="stats-title-row">
             <div>
-              <h1 className="stats-h1">
-                FIELD <span>RECORD</span>
-              </h1>
-              {username && (
-                <p className="stats-username-line">
-                  OPERATIVE: <strong>{username.toUpperCase()}</strong>
-                </p>
-              )}
+              <h1 className="stats-h1">FIELD <span>RECORD</span></h1>
+              <p className="stats-username-line">
+                OPERATIVE: <strong>{username.toUpperCase()}</strong>
+              </p>
             </div>
-            <Link to="/" className="stats-back-btn">
-              ← RETURN TO LOCKDOWN
-            </Link>
+            <div className="stats-nav-buttons">
+              <Link to="/leaderboard" className="stats-back-btn stats-back-btn--green">
+                ◈ LEADERBOARD
+              </Link>
+              <Link to="/" className="stats-back-btn">
+                ← RETURN TO LOCKDOWN
+              </Link>
+            </div>
           </div>
         </div>
 
-        {/* ── Top KPI cards ────────────────────────────────────────────── */}
+        {/* ── KPI cards ────────────────────────────────────────────────── */}
         <div className="stats-kpi-grid">
           <div className="kpi-card">
             <span className="kpi-label">SESSIONS SURVIVED</span>
-            <span className="kpi-value">{record?.sessions ?? 0}</span>
+            <span className="kpi-value">{totalSessions}</span>
             <span className="kpi-sub">COMPLETED LOCKDOWNS</span>
           </div>
           <div className="kpi-card kpi-card--green">
             <span className="kpi-label">TIME SURVIVED</span>
-            <span className="kpi-value">{totalHours}<small>H</small> {totalMins}<small>M</small></span>
+            <span className="kpi-value">{totalHours}<small>H</small> {remMins}<small>M</small></span>
             <span className="kpi-sub">TOTAL FOCUS TIME</span>
           </div>
           <div className="kpi-card">
             <span className="kpi-label">CURRENT STREAK</span>
-            <span className="kpi-value">{record?.streak ?? 0}</span>
+            <span className="kpi-value">{streak}</span>
             <span className="kpi-sub">CONSECUTIVE DAYS</span>
           </div>
           <div className="kpi-card">
@@ -200,9 +176,9 @@ export default function Stats() {
           </div>
           <div className="activity-grid" role="list" aria-label="28 day activity grid">
             {last28.map((date) => {
-              const level = cellIntensity(date);
-              const mins = minutesByDate.get(date) ?? 0;
-              const isToday = date === today();
+              const level   = cellIntensity(date);
+              const mins    = minutesByDate.get(date) ?? 0;
+              const isToday = date === todayStr();
               return (
                 <div
                   key={date}
@@ -216,19 +192,16 @@ export default function Stats() {
               );
             })}
           </div>
-          {/* Legend */}
           <div className="activity-legend" aria-hidden="true">
             <span>LESS</span>
-            <span className="activity-cell activity-cell--l0 legend-cell" />
-            <span className="activity-cell activity-cell--l1 legend-cell" />
-            <span className="activity-cell activity-cell--l2 legend-cell" />
-            <span className="activity-cell activity-cell--l3 legend-cell" />
-            <span className="activity-cell activity-cell--l4 legend-cell" />
+            {[0,1,2,3,4].map((l) => (
+              <span key={l} className={`activity-cell activity-cell--l${l} legend-cell`} />
+            ))}
             <span>MORE</span>
           </div>
         </section>
 
-        {/* ── Peak day callout ─────────────────────────────────────────── */}
+        {/* ── Peak day ─────────────────────────────────────────────────── */}
         {peakDate && (
           <section className="stats-section stats-peak">
             <div className="stats-section-heading">
@@ -262,7 +235,7 @@ export default function Stats() {
             <div className="session-log">
               {recentSessions.map((entry, i) => (
                 <div key={i} className="session-log-row">
-                  <span className="log-index">{String(recentSessions.length - i).padStart(2, "0")}</span>
+                  <span className="log-index">{String(i + 1).padStart(2, "0")}</span>
                   <span className="log-date">{shortDate(entry.date)}</span>
                   <div className="log-bar-wrap">
                     <div
@@ -277,14 +250,6 @@ export default function Stats() {
             </div>
           )}
         </section>
-
-        {/* ── Empty state if no data at all ────────────────────────────── */}
-        {!record && (
-          <div className="stats-empty-state">
-            <p>No survival data found.</p>
-            <Link to="/" className="stats-back-btn">Start your first lockdown →</Link>
-          </div>
-        )}
       </div>
     </main>
   );
